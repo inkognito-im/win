@@ -3,15 +3,23 @@ import { createServer, type Server } from "http";
 import { storage } from "./storage";
 import { z } from "zod";
 
-// Wildberries search response types
+// Wildberries search response types (v5 API)
+interface WBProductSize {
+  price: {
+    basic: number;
+    product: number;
+    total: number;
+  };
+}
+
 interface WBProduct {
   id: number;
   name: string;
   brand?: string;
-  priceU: number; // Price in kopeks (rubles * 100)
-  salePriceU?: number; // Sale price in kopeks
+  entity?: string;
   rating?: number;
   feedbacks?: number;
+  sizes: WBProductSize[];
 }
 
 interface WBSearchResponse {
@@ -32,9 +40,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       console.log(`Searching Wildberries for: ${query}`);
 
-      // Make request to Wildberries API
+      // Make request to Wildberries v5 API
       const wbResponse = await fetch(
-        `https://search.wb.ru/exactmatch/ru/common/v4/search?appType=1&curr=rub&dest=-1257786&query=${encodeURIComponent(query)}&resultset=catalog&sort=priceup&spp=30&suppressSpellcheck=false`,
+        `https://search.wb.ru/exactmatch/ru/common/v5/search?ab_testing=false&appType=1&curr=rub&dest=-1257786&query=${encodeURIComponent(query)}&resultset=catalog&sort=priceup&spp=30&suppressSpellcheck=false`,
         {
           headers: {
             "Accept": "application/json",
@@ -50,13 +58,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       const wbData: WBSearchResponse = await wbResponse.json();
       const products = wbData.data?.products || [];
+      
+      console.log(`Raw products count: ${products.length}`);
 
       // Transform and limit to top 10 products sorted by price
       const transformedProducts = products
         .slice(0, 10)
         .map((product) => {
-          // Use sale price if available, otherwise use regular price
-          const priceInKopeks = product.salePriceU ?? product.priceU;
+          // Get price from first size (usually all sizes have same price)
+          const priceInKopeks = product.sizes?.[0]?.price?.total || 0;
           const price = Math.floor(priceInKopeks / 100); // Convert kopeks to rubles
           
           const imageId = product.id;
@@ -66,18 +76,26 @@ export async function registerRoutes(app: Express): Promise<Server> {
           // Wildberries image URL pattern
           const imageUrl = `https://basket-${String(vol).padStart(2, '0')}.wbbasket.ru/vol${vol}/part${part}/${imageId}/images/c516x688/1.webp`;
           
+          // Create description from brand and entity
+          let description = "";
+          if (product.brand) description += `Бренд: ${product.brand}`;
+          if (product.entity && description) description += ` • ${product.entity}`;
+          if (product.entity && !description) description = product.entity;
+          if (!description) description = "Описание недоступно";
+          
           return {
             id: product.id,
             name: product.name || "Без названия",
-            description: product.brand ? `Бренд: ${product.brand}` : "Описание недоступно",
+            description,
             price,
             imageUrl,
             productUrl: `https://www.wildberries.ru/catalog/${product.id}/detail.aspx`,
             rating: product.rating || undefined
           };
-        });
+        })
+        .filter(p => p.price > 0); // Filter out products without valid prices
 
-      console.log(`Found ${transformedProducts.length} products`);
+      console.log(`Found ${transformedProducts.length} products with valid prices`);
       res.json(transformedProducts);
 
     } catch (error) {
